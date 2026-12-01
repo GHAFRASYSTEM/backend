@@ -69,10 +69,158 @@ async function nextUnpaidMonths(userId, count) {
   return out;
 }
 
+// Save a succeeded Stripe PaymentIntent as payments rows (one per month for
+// dues), then send the receipt. Safe to call from several places at once:
+// the app's /dues/confirm, the Stripe webhook and the reconcile sweeps.
+// The unique (intent, month) index stops double rows.
+async function recordIntent(intent) {
+  const userId = intent.metadata?.user_id;
+  const type   = intent.metadata?.type;
+  if (intent.status !== 'succeeded' || !userId || (type !== 'dues' && type !== 'donation')) {
+    return { skipped: true };
+  }
+  // A refund leaves the intent 'succeeded'; never record refunded money
+  const charge = typeof intent.latest_charge === 'object' ? intent.latest_charge : null;
+  if (charge?.refunded) return { skipped: true };
+  const month = parseInt(intent.metadata.month);
+  const year  = parseInt(intent.metadata.year);
+
+  // Months covered (older intents only carry month/year)
+  const covered = type === 'dues'
+    ? (intent.metadata.months
+        ? intent.metadata.months.split(',').map(s => { const [y, m] = s.split('-').map(Number); return { year: y, month: m }; })
+        : [{ year, month }])
+    : [{ year, month }];
+
+  // Already recorded (retry / webhook race)?
+  const { data: intentRows } = await supabase
+    .from('payments')
+    .select('id, month, year')
+    .eq('stripe_payment_intent_id', intent.id);
+  const recordedKeys = new Set((intentRows ?? []).map(monthKey));
+
+  // Months paid separately in the meantime are skipped, not double-recorded
+  let toInsert = covered.filter(m => !recordedKeys.has(monthKey(m)));
+  if (type === 'dues' && toInsert.length) {
+    const paid = await paidMonthKeys(userId, toInsert[0]);
+    toInsert = toInsert.filter(m => !paid.has(monthKey(m)));
+  }
+  if (!toInsert.length) return { already_recorded: true };
+
+  const perMonth = Math.round(intent.amount / covered.length) / 100;
+  const rows = toInsert.map(m => ({
+    user_id:                  userId,
+    type,
+    month:                    m.month,
+    year:                     m.year,
+    amount:                   type === 'dues' ? perMonth : intent.amount / 100,
+    currency:                 intent.currency.toUpperCase(),
+    method:                   'card',
+    status:                   'completed',
+    stripe_payment_intent_id: intent.id,
+    label:                    type === 'dues' && covered.length > 1
+      ? `${monthName(m)} Dues ${m.year} (advance)`
+      : intent.metadata.label,
+  }));
+
+  const { data: inserted, error: insertError } = await supabase
+    .from('payments')
+    .insert(rows)
+    .select();
+
+  if (insertError) {
+    // Another path (confirm / webhook / reconcile) recorded it a moment ago
+    if (insertError.code === '23505') return { already_recorded: true };
+    throw insertError;
+  }
+  const payment = { ...inserted[0], months_covered: toInsert };
+
+  const { data: profile } = await supabase
+    .from('profiles')
+    .select('name, email')
+    .eq('id', userId)
+    .single();
+
+  if (profile) {
+    const coveredLabel = toInsert.length === 1
+      ? `${monthName(toInsert[0])} ${toInsert[0].year}`
+      : `${toInsert.length} months (${shortName(toInsert[0])} ${toInsert[0].year} – ${shortName(toInsert[toInsert.length - 1])} ${toInsert[toInsert.length - 1].year})`;
+
+    const notifBody = type === 'dues'
+      ? `Your dues for ${coveredLabel} (€${intent.amount / 100}) have been received. Thank you!`
+      : `Your donation of €${intent.amount / 100} has been received. Thank you! `;
+
+    const mailPayload = type === 'dues'
+      ? mailService.sendDuesReceipt({
+          name:     profile.name,
+          email:    profile.email,
+          month:    coveredLabel,
+          year:     '',
+          amount:   intent.amount / 100,
+          currency: intent.currency.toUpperCase(),
+        })
+      : mailService.sendDonationReceipt?.({
+          name:     profile.name,
+          email:    profile.email,
+          amount:   intent.amount / 100,
+          currency: intent.currency.toUpperCase(),
+        });
+
+    await Promise.allSettled([
+      mailPayload,
+      notificationService.sendToUser(userId, {
+        title: 'Payment confirmed',
+        body:  notifBody,
+      }, { type: 'dues' }, 'dues'),
+    ]);
+  }
+
+  return payment;
+}
+
+// Look back this far when re-checking Stripe for payments the app never confirmed
+const RECONCILE_DAYS = 120;
+
+// Record any succeeded payment of this member that is missing (e.g. the app
+// closed or lost network between paying and /dues/confirm).
+const lastReconciled = new Map();   // userId -> ms, so the dues screen stays fast
+const RECONCILE_EVERY_MS = 10 * 60 * 1000;
+
+async function reconcileUser(userId, { force = false } = {}) {
+  const last = lastReconciled.get(userId) ?? 0;
+  if (!force && Date.now() - last < RECONCILE_EVERY_MS) return 0;
+  lastReconciled.set(userId, Date.now());
+
+  const since = Math.floor(Date.now() / 1000) - RECONCILE_DAYS * 86400;
+  const res = await stripe.paymentIntents.search({
+    query: `metadata['user_id']:'${userId}' AND status:'succeeded' AND created>${since}`,
+    limit: 100,
+    expand: ['data.latest_charge'],
+  });
+  let recorded = 0;
+  for (const intent of res.data) {
+    const r = await recordIntent(intent);
+    if (r && !r.already_recorded && !r.skipped) recorded++;
+  }
+  return recorded;
+}
+
+// Run fn but give up waiting after ms (it keeps running in the background)
+function withTimeout(promise, ms) {
+  return Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), ms))]);
+}
+
 export const duesService = {
 
   // ── Dues status: this month + how far ahead the member has paid ──────────
   async getStatus(userId) {
+    // Catch payments the app never confirmed before reading the status.
+    // Never let Stripe slowness or errors break the dues screen.
+    await withTimeout(
+      reconcileUser(userId).catch(err => console.error('[dues] reconcile failed:', err?.message ?? err)),
+      4000,
+    );
+
     const now = currentMonth();
     const { month, year } = now;
 
@@ -208,111 +356,32 @@ export const duesService = {
   },
 
   // ── Confirm Payment ─────────────────────────────────────────────────────
-  async confirmPayment(
-    userId,
-    paymentIntentId,
-    type,
-  ) {
-    const intent = await stripe.paymentIntents.retrieve(paymentIntentId);
+  async confirmPayment(userId, paymentIntentId, _type) {
+    const intent = await stripe.paymentIntents.retrieve(paymentIntentId, { expand: ['latest_charge'] });
 
     if (intent.status !== 'succeeded') {
       throw Errors.badRequest(`Payment not completed. Status: ${intent.status}`);
     }
-
     if (intent.metadata.user_id !== userId) {
       throw Errors.forbidden();
     }
+    return recordIntent(intent);
+  },
 
-    const month = parseInt(intent.metadata.month);
-    const year  = parseInt(intent.metadata.year);
+  // ── Reconcile: record succeeded Stripe payments missing from the DB ──────
+  reconcileUser,
 
-    // Months covered (older intents only carry month/year)
-    const covered = type === 'dues'
-      ? (intent.metadata.months
-          ? intent.metadata.months.split(',').map(s => { const [y, m] = s.split('-').map(Number); return { year: y, month: m }; })
-          : [{ year, month }])
-      : [{ year, month }];
-
-    // Already recorded (retry / webhook race)?
-    const { data: intentRows } = await supabase
-      .from('payments')
-      .select('id, month, year')
-      .eq('stripe_payment_intent_id', intent.id);
-    const recordedKeys = new Set((intentRows ?? []).map(monthKey));
-
-    // Months paid separately in the meantime are skipped, not double-recorded
-    let toInsert = covered.filter(m => !recordedKeys.has(monthKey(m)));
-    if (type === 'dues' && toInsert.length) {
-      const paid = await paidMonthKeys(userId, toInsert[0]);
-      toInsert = toInsert.filter(m => !paid.has(monthKey(m)));
+  // Sweep every app payment from the last few days (run by the jobs)
+  async reconcileRecent(days = 7) {
+    const since = Math.floor(Date.now() / 1000) - days * 86400;
+    let recorded = 0;
+    for await (const intent of stripe.paymentIntents.list({ created: { gte: since }, limit: 100, expand: ['data.latest_charge'] })) {
+      if (intent.status !== 'succeeded' || !intent.metadata?.user_id) continue;
+      const r = await recordIntent(intent);
+      if (r && !r.already_recorded && !r.skipped) recorded++;
     }
-    if (!toInsert.length) return { already_recorded: true };
-
-    const perMonth = Math.round(intent.amount / covered.length) / 100;
-    const rows = toInsert.map(m => ({
-      user_id:                  userId,
-      type,
-      month:                    m.month,
-      year:                     m.year,
-      amount:                   type === 'dues' ? perMonth : intent.amount / 100,
-      currency:                 intent.currency.toUpperCase(),
-      method:                   'card',
-      status:                   'completed',
-      stripe_payment_intent_id: intent.id,
-      label:                    type === 'dues' && covered.length > 1
-        ? `${monthName(m)} Dues ${m.year} (advance)`
-        : intent.metadata.label,
-    }));
-
-    const { data: inserted, error: insertError } = await supabase
-      .from('payments')
-      .insert(rows)
-      .select();
-
-    if (insertError) throw insertError;
-    const payment = { ...inserted[0], months_covered: toInsert };
-
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('name, email')
-      .eq('id', userId)
-      .single();
-
-    if (profile) {
-      const coveredLabel = toInsert.length === 1
-        ? `${monthName(toInsert[0])} ${toInsert[0].year}`
-        : `${toInsert.length} months (${shortName(toInsert[0])} ${toInsert[0].year} – ${shortName(toInsert[toInsert.length - 1])} ${toInsert[toInsert.length - 1].year})`;
-
-      const notifBody = type === 'dues'
-        ? `Your dues for ${coveredLabel} (€${intent.amount / 100}) have been received. Thank you!`
-        : `Your donation of €${intent.amount / 100} has been received. Thank you! `;
-
-      const mailPayload = type === 'dues'
-        ? mailService.sendDuesReceipt({
-            name:     profile.name,
-            email:    profile.email,
-            month:    coveredLabel,
-            year:     '',
-            amount:   intent.amount / 100,
-            currency: intent.currency.toUpperCase(),
-          })
-        : mailService.sendDonationReceipt?.({
-            name:     profile.name,
-            email:    profile.email,
-            amount:   intent.amount / 100,
-            currency: intent.currency.toUpperCase(),
-          });
-
-      await Promise.allSettled([
-        mailPayload,
-        notificationService.sendToUser(userId, {
-          title: 'Payment confirmed',
-          body:  notifBody,
-        }, { type: 'dues' }, 'dues'),
-      ]);
-    }
-
-    return payment;
+    if (recorded) console.log(`[dues] reconcile recorded ${recorded} missed payment(s)`);
+    return recorded;
   },
 
   // ── Stripe Webhook ──────────────────────────────────────────────────────
@@ -332,8 +401,7 @@ export const duesService = {
     switch (event.type) {
       case 'payment_intent.succeeded': {
         const intent = event.data.object;
-        const t = intent.metadata?.type ?? 'unknown';
-        console.log(`Webhook: ${t} paid — ${intent.metadata?.email}`);
+        await recordIntent(intent);
         break;
       }
 

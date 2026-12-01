@@ -9,6 +9,10 @@ import { runMeetingCountdown }      from './meeting-countdown.job';
 import { runAttendanceReminders }   from './attendance-reminders.job';
 import { runDuesReminder }          from './dues-reminder.job';
 import { runFrenchPracticeReminder } from './french-practice.job';
+import { duesService }              from '../modules/dues/dues.service';
+
+// Record card payments the app paid for but never confirmed
+const runPaymentReconcile = async () => { await duesService.reconcileRecent(7); };
 
 function guard(name: string, fn: () => Promise<void>) {
   let running = false;
@@ -33,6 +37,7 @@ export function startJobs() {
   cron.schedule('*/5 * * * *', guard('meeting-countdown',    runMeetingCountdown),           opts);
   cron.schedule('*/15 * * * *', guard('dues-reminder',       runDuesReminder),               opts);
   cron.schedule('*/15 * * * *', guard('french-practice',     runFrenchPracticeReminder),     opts);
+  cron.schedule('*/30 * * * *', guard('payment-reconcile',   runPaymentReconcile),           opts);
 
   console.log(`⏰ Jobs scheduled (${env.APP_TIMEZONE}): attendance reminders, meeting countdown, dues, French practice`);
 }
@@ -52,6 +57,7 @@ export async function runAllJobsOnce() {
     ['countdown', runMeetingCountdown],
     ['dues', runDuesReminder],
     ['practice', runFrenchPracticeReminder],
+    ['payments', runPaymentReconcile],
   ] as const) {
     try { await fn(); results[name] = 'ok'; }
     catch (err: any) { results[name] = `error: ${err?.message ?? err}`; }
