@@ -71,7 +71,7 @@ async function nextUnpaidMonths(userId, count) {
 
 // Save a succeeded Stripe PaymentIntent as payments rows (one per month for
 // dues), then send the receipt. Safe to call from several places at once:
-// the app's /dues/confirm, the Stripe webhook and the reconcile sweeps.
+// the app's /dues/confirm, the Stripe webhook and the dues-screen check.
 // The unique (intent, month) index stops double rows.
 async function recordIntent(intent) {
   const userId = intent.metadata?.user_id;
@@ -370,19 +370,6 @@ export const duesService = {
 
   // ── Reconcile: record succeeded Stripe payments missing from the DB ──────
   reconcileUser,
-
-  // Sweep every app payment from the last few days (run by the jobs)
-  async reconcileRecent(days = 7) {
-    const since = Math.floor(Date.now() / 1000) - days * 86400;
-    let recorded = 0;
-    for await (const intent of stripe.paymentIntents.list({ created: { gte: since }, limit: 100, expand: ['data.latest_charge'] })) {
-      if (intent.status !== 'succeeded' || !intent.metadata?.user_id) continue;
-      const r = await recordIntent(intent);
-      if (r && !r.already_recorded && !r.skipped) recorded++;
-    }
-    if (recorded) console.log(`[dues] reconcile recorded ${recorded} missed payment(s)`);
-    return recorded;
-  },
 
   // ── Stripe Webhook ──────────────────────────────────────────────────────
   async handleWebhook(rawBody, signature) {
