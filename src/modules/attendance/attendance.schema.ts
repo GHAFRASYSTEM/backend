@@ -3,7 +3,7 @@ import { z } from 'zod';
 // The phone only sends where the member is; the server decides whether the
 // check-in is valid (meeting open today, time window, geofence, GPS accuracy).
 // accuracy is the GPS accuracy the phone reports, in metres.
-// check_in_code is accepted from older app versions but no longer required.
+// check_in_code is ignored; old app versions may still send it.
 export const CheckInSchema = z.object({
   meeting_id: z.uuid(),
   check_in_code: z.string().trim().max(32).optional(),

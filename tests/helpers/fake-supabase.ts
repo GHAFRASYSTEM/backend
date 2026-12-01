@@ -12,10 +12,13 @@ export const TOKENS = {
   member: 'member-token',
 } as const;
 
-const USERS: Record<string, { id: string; role: string }> = {
-  [TOKENS.admin]:  { id: ADMIN_ID,  role: 'admin'  },
-  [TOKENS.member]: { id: MEMBER_ID, role: 'member' },
+const USERS: Record<string, { id: string; role: string; email: string }> = {
+  [TOKENS.admin]:  { id: ADMIN_ID,  role: 'admin',  email: 'admin@ghafra.test'  },
+  [TOKENS.member]: { id: MEMBER_ID, role: 'member', email: 'member@ghafra.test' },
 };
+
+/** Emails on admin_allowlist. Tests can remove one to simulate revoked access. */
+export const ALLOWLIST = new Set<string>(['admin@ghafra.test']);
 
 export interface QueryResult {
   data?:  unknown;
@@ -36,6 +39,11 @@ function defaultResult(query: RecordedQuery): QueryResult {
     const id   = query.calls.find(c => c.method === 'eq' && c.args[0] === 'id')?.args[1];
     const user = Object.values(USERS).find(u => u.id === id);
     return user ? { data: { role: user.role } } : { error: { message: 'not found' } };
+  }
+  // requireRole re-checks admins against the allowlist by email.
+  if (query.table === 'admin_allowlist') {
+    const email = query.calls.find(c => c.method === 'eq' && c.args[0] === 'email')?.args[1] as string;
+    return { data: ALLOWLIST.has(email) ? { email } : null };
   }
   return {};
 }
@@ -67,7 +75,7 @@ export const fakeSupabase = {
     async getUser(token: string) {
       const user = USERS[token];
       return user
-        ? { data: { user: { id: user.id, role: 'authenticated' } }, error: null }
+        ? { data: { user: { id: user.id, email: user.email, role: 'authenticated' } }, error: null }
         : { data: { user: null }, error: { message: 'invalid token' } };
     },
   },

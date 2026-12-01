@@ -1,4 +1,3 @@
-import { randomInt } from 'crypto';
 import { supabase } from '../../config/supabase';
 import { Errors } from '../../shared/errors';
 import { runAttendanceReminders } from '../../jobs/attendance-reminders.job';
@@ -20,15 +19,12 @@ import type {
 const MEETINGS = 'attendance_meetings';
 const RECORDS = 'attendance_records';
 
-// Every column except check_in_code, which members must never receive
+// Meeting columns returned to admins and members
 const MEETING_COLUMNS = 'id, title, description, location_name, meeting_date, starts_at, ends_at, latitude, longitude, radius_m, is_active, cancelled_at, created_at, updated_at';
 
 const MEMBER_FIELDS = 'id, name, email, photo_url';
 const RECORD_SELECT = `id, meeting_id, user_id, status, recorded_at, validation_status, distance_m, member:profiles!attendance_records_user_id_profiles_fkey(${MEMBER_FIELDS})`;
 
-// No 0/O or 1/I, since the code is read out in the room and typed on a phone
-const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const CODE_LENGTH = 6;
 
 const EARTH_RADIUS_M = 6371000;
 // Phone fixes worse than this are rejected rather than trusted
@@ -89,12 +85,6 @@ function withStatus<T extends MeetingTiming>(meeting: T) {
 // member_since, or the account creation date when it is empty
 function joinedOn(profile: { member_since: string | null; created_at: string }): string {
   return profile.member_since ?? profile.created_at.slice(0, 10);
-}
-
-function generateCheckInCode(): string {
-  let code = '';
-  for (let i = 0; i < CODE_LENGTH; i++) code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
-  return code;
 }
 
 // The check-in window must sit on meeting_date in Paris time, ending after it starts
@@ -285,7 +275,7 @@ export const attendanceService = {
   async checkIn(userId: string, input: CheckInInput) {
     const { data: meeting, error: meetingError } = await supabase
       .from(MEETINGS)
-      .select('id, meeting_date, starts_at, ends_at, cancelled_at, is_active, latitude, longitude, radius_m, check_in_code')
+      .select('id, meeting_date, starts_at, ends_at, cancelled_at, is_active, latitude, longitude, radius_m')
       .eq('id', input.meeting_id)
       .maybeSingle();
 
@@ -443,17 +433,22 @@ export const attendanceService = {
     return withStatus(data);
   },
 
-  // The only response that carries check_in_code, for the admin to announce
   async createMeeting(input: CreateMeetingInput) {
     assertValidWindow(input);
 
-    const row: Record<string, unknown> = { ...input, check_in_code: generateCheckInCode() };
+    const row: Record<string, unknown> = { ...input };
     if (input.is_active) row.activated_at = new Date().toISOString();
 
-    let res = await supabase.from(MEETINGS).insert(row).select(`${MEETING_COLUMNS}, check_in_code`).single();
+    let res = await supabase.from(MEETINGS).insert(row).select(MEETING_COLUMNS).single();
     if (res.error && /activated_at/.test(res.error.message)) {
       delete row.activated_at;
-      res = await supabase.from(MEETINGS).insert(row).select(`${MEETING_COLUMNS}, check_in_code`).single();
+      res = await supabase.from(MEETINGS).insert(row).select(MEETING_COLUMNS).single();
+    }
+    // Until migration 012 has run, the legacy check_in_code column is still
+    // NOT NULL. Fill it with an unused placeholder; nobody ever sees it.
+    if (res.error && /check_in_code/.test(res.error.message)) {
+      row.check_in_code = 'unused';
+      res = await supabase.from(MEETINGS).insert(row).select(MEETING_COLUMNS).single();
     }
     if (res.error) throw Errors.internal(res.error.message);
 
@@ -510,25 +505,6 @@ export const attendanceService = {
     const data = await updateMeetingRow(meetingId, patch);
     if (input.is_active) triggerReminders(meetingId);
     return withStatus(data);
-  },
-
-  // Admin: read the code to announce in the room (it is never sent to members)
-  async getCheckInCode(meetingId: string) {
-    const { data, error } = await supabase
-      .from(MEETINGS).select('id, check_in_code').eq('id', meetingId).maybeSingle();
-    if (error) throw Errors.internal(error.message);
-    if (!data) throw Errors.notFound('Meeting');
-    return { meeting_id: data.id, check_in_code: data.check_in_code };
-  },
-
-  // Admin: issue a fresh code, e.g. if the old one leaked outside the room
-  async regenerateCheckInCode(meetingId: string) {
-    await attendanceService.getMeeting(meetingId);
-    const code = generateCheckInCode();
-    const { error } = await supabase
-      .from(MEETINGS).update({ check_in_code: code, updated_at: new Date().toISOString() }).eq('id', meetingId);
-    if (error) throw Errors.internal(error.message);
-    return { meeting_id: meetingId, check_in_code: code };
   },
 
   // Records go with it through the cascading foreign key
