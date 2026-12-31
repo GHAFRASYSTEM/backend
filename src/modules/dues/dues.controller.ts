@@ -4,7 +4,26 @@ import { duesService } from './dues.service';
 import {
   CreatePaymentIntentSchema,
   ConfirmPaymentSchema,
+  DonationCheckoutSchema,
 } from './dues.schema';
+import { supabase } from '../../config/supabase';
+
+// The website sends a token when the donor is signed in; donating never needs one
+async function optionalUserId(req: Request): Promise<string | null> {
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) return null;
+  const { data } = await supabase.auth.getUser(header.slice(7).trim()).catch(() => ({ data: { user: null } }));
+  return data.user?.id ?? null;
+}
+
+const validationError = (res: Response, err: ZodError) => res.status(422).json({
+  success: false,
+  error: {
+    message: err.issues[0]?.message ?? 'Validation failed',
+    code:    'VALIDATION_ERROR',
+    issues:  err.issues.map(i => ({ field: i.path.join('.'), message: i.message })),
+  },
+});
 import { ok, created } from '../../shared/response';
 
 export const duesController = {
@@ -79,6 +98,31 @@ export const duesController = {
       }
       next(err);
     }
+  },
+
+  // POST /dues/donations/checkout  (no auth needed — guests can donate)
+  async donationCheckout(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { amount, name, email, anonymous } = DonationCheckoutSchema.parse(req.body);
+      const result = await duesService.createDonationCheckout({
+        amountCents: Math.round(amount * 100),
+        userId:      await optionalUserId(req),
+        name,
+        email:       email || undefined,
+        anonymous,
+      });
+      return created(res, result);
+    } catch (err) {
+      if (err instanceof ZodError) return validationError(res, err);
+      next(err);
+    }
+  },
+
+  // GET /dues/donations/checkout/:sessionId  (thank-you page)
+  async donationCheckoutStatus(req: Request, res: Response, next: NextFunction) {
+    try {
+      return ok(res, await duesService.confirmDonationCheckout(String(req.params.sessionId)));
+    } catch (err) { next(err); }
   },
 
   // POST /dues/webhook  (no auth — Stripe calls this)

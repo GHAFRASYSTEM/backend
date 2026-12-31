@@ -28,14 +28,15 @@ const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) 
   });
 };
 const uid = (req: Request) => req.user!.id;
+const who = (req: Request) => ({ id: req.user!.id, email: req.user!.email ?? null });
 
 /** GET /tcf/attempts — my exams, today's progress and which session is next */
-router.get('/attempts', wrap(async (req, res) => ok(res, await tcfService.history(uid(req)))));
+router.get('/attempts', wrap(async (req, res) => ok(res, await tcfService.history(who(req)))));
 
 /** POST /tcf/attempts — start a new exam (reuses a stored one when possible) */
 router.post('/attempts', wrap(async (req, res) => {
   const { session } = StartSchema.parse(req.body ?? {});
-  return created(res, await tcfService.start(uid(req), session));
+  return created(res, await tcfService.start(who(req), session));
 }));
 
 /** GET /tcf/attempts/:id — progress, clocks and the open section's questions */

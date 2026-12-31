@@ -44,6 +44,10 @@ const schema = z.object({
   JOBS_SECRET:           z.string().min(16).optional(),
   // Shown as the sender name in emails
   APP_NAME:              z.string().default('GHAFRA'),
+  // Public website: Stripe Checkout returns donors here
+  WEBSITE_URL:           z.string().url().default('https://www.ghafra.com'),
+  // Comma-separated emails with full TCF access without dues (staff/testing)
+  TCF_EXEMPT_EMAILS:     z.string().default('gyamfiagyemang999@gmail.com'),
 });
 
 const parsed = schema.safeParse(process.env);

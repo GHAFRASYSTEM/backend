@@ -12,5 +12,13 @@ export const ConfirmPaymentSchema = z.object({
   type:              z.enum(['dues', 'donation']),
 });
 
+// Website donation (no account needed). Amount in euros.
+export const DonationCheckoutSchema = z.object({
+  amount:    z.number().min(1).max(10000),
+  name:      z.string().trim().max(120).optional(),
+  email:     z.string().trim().email().max(200).optional().or(z.literal('')),
+  anonymous: z.boolean().default(false),
+});
+
 export type CreatePaymentIntentInput = z.infer<typeof CreatePaymentIntentSchema>;
 export type ConfirmPaymentInput      = z.infer<typeof ConfirmPaymentSchema>;

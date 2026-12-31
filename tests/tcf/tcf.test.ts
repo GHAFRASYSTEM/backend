@@ -88,3 +88,18 @@ describe('/tcf routes', () => {
     expect((await request(app).get('/tcf/attempts/not-a-uuid').set(auth('member'))).status).toBe(422);
   });
 });
+
+describe('TCF access', () => {
+  it('asks members without this month’s dues to pay before Exam 2', async () => {
+    const res = await request(app).post('/tcf/attempts').set(auth('member')).send({ session: 'targeted' });
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('DUES_REQUIRED');
+    expect(res.body.error.message).toBe('Pay your dues for the month to have access to this feature.');
+  });
+
+  it('keeps TCF for members only', async () => {
+    const res = await request(app).post('/tcf/attempts').set(auth('admin')).send({ session: 'balanced' });
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('MEMBERS_ONLY');
+  });
+});

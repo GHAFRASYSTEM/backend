@@ -22,6 +22,8 @@ import { errorHandler }    from './middleware/error.middleware';
 import { runAllJobsOnce }   from './jobs';
 
 const app = express();
+// Behind Render's proxy: req.ip is the visitor, so per-IP limits work
+app.set('trust proxy', 1);
 
 app.use(helmet());
 app.use(cors({ origin: '*' }));

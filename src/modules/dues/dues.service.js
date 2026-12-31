@@ -74,14 +74,21 @@ async function nextUnpaidMonths(userId, count) {
 // the app's /dues/confirm, the Stripe webhook and the dues-screen check.
 // The unique (intent, month) index stops double rows.
 async function recordIntent(intent) {
-  const userId = intent.metadata?.user_id;
+  const userId = intent.metadata?.user_id || null;
   const type   = intent.metadata?.type;
-  if (intent.status !== 'succeeded' || !userId || (type !== 'dues' && type !== 'donation')) {
+  // Website donations may come from people without an account
+  const guest  = !userId && type === 'donation' && intent.metadata?.source === 'website';
+  if (intent.status !== 'succeeded' || (!userId && !guest) || (type !== 'dues' && type !== 'donation')) {
     return { skipped: true };
   }
   // A refund leaves the intent 'succeeded'; never record refunded money
-  const charge = typeof intent.latest_charge === 'object' ? intent.latest_charge : null;
+  let charge = typeof intent.latest_charge === 'object' ? intent.latest_charge : null;
+  if (!charge && guest && typeof intent.latest_charge === 'string') {
+    // Webhook events carry only the charge id; the donor's details live on it
+    charge = await stripe.charges.retrieve(intent.latest_charge).catch(() => null);
+  }
   if (charge?.refunded) return { skipped: true };
+  if (guest) return recordGuestDonation(intent, charge);
   const month = parseInt(intent.metadata.month);
   const year  = parseInt(intent.metadata.year);
 
@@ -118,6 +125,7 @@ async function recordIntent(intent) {
     method:                   'card',
     status:                   'completed',
     stripe_payment_intent_id: intent.id,
+    ...(intent.metadata?.source === 'website' ? { source: 'website' } : {}),
     label:                    type === 'dues' && covered.length > 1
       ? `${monthName(m)} Dues ${m.year} (advance)`
       : intent.metadata.label,
@@ -176,6 +184,140 @@ async function recordIntent(intent) {
   }
 
   return payment;
+}
+
+// A website donation from someone without an account: one payments row with
+// no user_id, keeping the name/email they gave at Stripe Checkout.
+async function recordGuestDonation(intent, charge) {
+  const { data: existing } = await supabase
+    .from('payments')
+    .select('id')
+    .eq('stripe_payment_intent_id', intent.id)
+    .maybeSingle();
+  if (existing) return { already_recorded: true };
+
+  const billing = charge?.billing_details ?? {};
+  const email = (billing.email || intent.receipt_email || intent.metadata.donor_email || '').trim() || null;
+  const name  = (billing.name || intent.metadata.donor_name || '').trim() || null;
+  const anonymous = intent.metadata.anonymous === '1';
+
+  const { data: inserted, error } = await supabase
+    .from('payments')
+    .insert({
+      user_id:                  null,
+      type:                     'donation',
+      month:                    parseInt(intent.metadata.month),
+      year:                     parseInt(intent.metadata.year),
+      amount:                   intent.amount / 100,
+      currency:                 intent.currency.toUpperCase(),
+      method:                   'card',
+      status:                   'completed',
+      stripe_payment_intent_id: intent.id,
+      label:                    intent.metadata.label,
+      donor_name:               anonymous ? 'Anonymous' : name,
+      donor_email:              email,
+      source:                   'website',
+    })
+    .select()
+    .single();
+
+  if (error) {
+    if (error.code === '23505') return { already_recorded: true };
+    throw error;
+  }
+
+  if (email) {
+    await Promise.allSettled([
+      mailService.sendDonationReceipt({
+        name:     name || 'friend of GHAFRA',
+        email,
+        amount:   intent.amount / 100,
+        currency: intent.currency.toUpperCase(),
+      }),
+    ]);
+  }
+  return inserted;
+}
+
+const MIN_DONATION_CENTS = 100;        // €1
+const MAX_DONATION_CENTS = 1_000_000;  // €10,000
+
+// Stripe Checkout for a website donation. userId is set when the donor is
+// signed in, so the gift also shows in their own transactions.
+async function createDonationCheckout({ amountCents, userId, name, email, anonymous }) {
+  if (!Number.isInteger(amountCents) || amountCents < MIN_DONATION_CENTS) {
+    throw Errors.badRequest('Donation amount must be at least €1');
+  }
+  if (amountCents > MAX_DONATION_CENTS) {
+    throw Errors.badRequest('For donations above €10,000 please contact GHAFRA directly');
+  }
+
+  let profile = null;
+  if (userId) {
+    const { data } = await supabase.from('profiles').select('name, email').eq('id', userId).maybeSingle();
+    profile = data;
+  }
+  const donorName  = (profile?.name  || name  || '').trim().slice(0, 120);
+  const donorEmail = (profile?.email || email || '').trim().slice(0, 200);
+  const { month, year } = currentMonth();
+  const label = `Donation — ${monthName({ year, month })} ${year}`;
+  const site  = env.WEBSITE_URL.replace(/\/$/, '');
+
+  const session = await stripe.checkout.sessions.create({
+    mode: 'payment',
+    line_items: [{
+      quantity: 1,
+      price_data: {
+        currency:     DUES_CURRENCY,
+        unit_amount:  amountCents,
+        product_data: { name: 'Donation to GHAFRA', description: 'Ghana–France Association' },
+      },
+    }],
+    ...(donorEmail ? { customer_email: donorEmail } : {}),
+    submit_type: 'donate',
+    payment_intent_data: {
+      description: `GHAFRA Donation — ${anonymous ? 'Anonymous' : donorName || 'website donor'}`,
+      metadata: {
+        type:        'donation',
+        source:      'website',
+        month:       String(month),
+        year:        String(year),
+        label,
+        anonymous:   anonymous ? '1' : '0',
+        ...(profile ? { user_id: userId, name: profile.name ?? '', email: profile.email ?? '' } : {}),
+        ...(donorName  ? { donor_name: donorName } : {}),
+        ...(donorEmail ? { donor_email: donorEmail } : {}),
+      },
+    },
+    success_url: `${site}/get-involved/donation?status=success&session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url:  `${site}/get-involved?donation=cancelled#donate`,
+  });
+
+  return { url: session.url, session_id: session.id };
+}
+
+// Called by the website's thank-you page: records the gift straight away
+// (the webhook does the same; whichever runs first wins).
+async function confirmDonationCheckout(sessionId) {
+  if (!/^cs_(test|live)_[A-Za-z0-9]+$/.test(sessionId)) throw Errors.badRequest('Invalid session');
+  const session = await stripe.checkout.sessions.retrieve(sessionId, {
+    expand: ['payment_intent.latest_charge'],
+  });
+  const intent = session.payment_intent;
+  if (session.payment_status !== 'paid' || !intent || typeof intent !== 'object') {
+    return { paid: false, status: session.status };
+  }
+  if (intent.metadata?.type !== 'donation' || intent.metadata?.source !== 'website') {
+    throw Errors.badRequest('Not a website donation');
+  }
+  await recordIntent(intent);
+  return {
+    paid:     true,
+    amount:   intent.amount / 100,
+    currency: intent.currency.toUpperCase(),
+    name:     intent.metadata.anonymous === '1' ? null : (session.customer_details?.name || intent.metadata.donor_name || null),
+    email:    session.customer_details?.email ?? null,
+  };
 }
 
 // Look back this far when re-checking Stripe for payments the app never confirmed
@@ -370,6 +512,10 @@ export const duesService = {
 
   // ── Reconcile: record succeeded Stripe payments missing from the DB ──────
   reconcileUser,
+
+  // ── Website donations (guests welcome) ──────────────────────────────────
+  createDonationCheckout,
+  confirmDonationCheckout,
 
   // ── Stripe Webhook ──────────────────────────────────────────────────────
   async handleWebhook(rawBody, signature) {
