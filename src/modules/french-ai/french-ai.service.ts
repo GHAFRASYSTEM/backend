@@ -76,7 +76,7 @@ import { supabase } from '../../config/supabase';
 // linear FRENCH:/ENGLISH:/... format the chat tutor uses. This wraps the
 // "ask for strict JSON, strip fences, parse, throw AppError on failure" dance
 // so each feature below stays short.
-async function callGroqForJSON<T>(
+export async function callGroqForJSON<T>(
   systemPrompt: string,
   userContent: string,
   opts?: { temperature?: number; max_tokens?: number },
@@ -255,7 +255,7 @@ function chunkForBasicTTS(text: string, max = 180): string[] {
   return out;
 }
 
-async function basicTTS(text: string): Promise<Buffer> {
+export async function basicTTS(text: string): Promise<Buffer> {
   const parts = chunkForBasicTTS(stripAudioTags(text));
   const buffers: Buffer[] = [];
   for (const part of parts) {
