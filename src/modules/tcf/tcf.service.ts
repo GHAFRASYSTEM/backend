@@ -49,8 +49,10 @@ async function createExam(band: Band, focus: string[]): Promise<string> {
 
 /** Keep a couple of ready exams per band so most members start instantly. */
 async function topUpPool(band: Band) {
+  // Exams stuck in 'generating' after a restart do not count
+  const fresh = new Date(Date.now() - STALE_GENERATION_MS).toISOString();
   const { count } = await supabase.from('tcf_exams').select('id', { count: 'exact', head: true })
-    .eq('band', band).in('status', ['ready', 'generating']);
+    .eq('band', band).or(`status.eq.ready,and(status.eq.generating,created_at.gt.${fresh})`);
   if ((count ?? 0) < 3 && generating.size < 2) await createExam(band, []);
 }
 
@@ -519,4 +521,4 @@ Return {"summary": 2–3 sentences, "strengths": exactly 3, "weaknesses": exactl
 export { SECTIONS };
 
 /** Internals exposed for unit tests only. */
-export const __test = { estimateLevel, gradeMcq, closeExpired, publicItems, cleanAnswers, currentSection };
+export const __test = { generatingNow: () => generating.size, estimateLevel, gradeMcq, closeExpired, publicItems, cleanAnswers, currentSection };
