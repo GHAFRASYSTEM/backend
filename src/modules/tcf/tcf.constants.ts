@@ -18,6 +18,18 @@ export const SECTIONS: { key: SectionKey; title: string; titleEn: string; minute
 
 export const MCQ_SECTIONS: McqSectionKey[] = ['listening', 'structures', 'reading'];
 
+/**
+ * Listening and reading use a few longer documents with several questions
+ * each (sizes add up to the section's 29 questions), easiest first.
+ */
+export const GROUP_SIZES: Record<'listening' | 'reading', number[]> = {
+  listening: [4, 5, 5, 5, 5, 5],
+  reading:   [4, 5, 5, 5, 5, 5],
+};
+
+/** Stored in each exam's content. Older exams (one document per question) are no longer handed out. */
+export const EXAM_FORMAT = 2;
+
 /** Answers that arrive this long after the clock ran out still count (network lag). */
 export const GRACE_MS = 60_000;
 

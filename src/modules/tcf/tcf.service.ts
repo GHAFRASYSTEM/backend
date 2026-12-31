@@ -14,7 +14,7 @@ import { AppError } from '../../shared/errors';
 import { Errors } from '../../shared/errors';
 import { logPractice } from '../french-ai/french-ai.service';
 import {
-  GRACE_MS, LEVELS, MCQ_SECTIONS, SECTIONS, UNOFFICIAL_NOTICE,
+  EXAM_FORMAT, GRACE_MS, LEVELS, MCQ_SECTIONS, SECTIONS, UNOFFICIAL_NOTICE,
   type Band, type Level, type McqSectionKey, type SectionKey, type Session,
 } from './tcf.constants';
 import {
@@ -82,12 +82,15 @@ async function createExam(band: Band, focus: string[]): Promise<string> {
   return data.id;
 }
 
+/** PostgREST filter: exams in the current (grouped) format. */
+const CURRENT_FORMAT = `content->>version.eq.${EXAM_FORMAT}`;
+
 /** Keep a couple of ready exams per band so most members start instantly. */
 async function topUpPool(band: Band) {
   // Exams stuck in 'generating' after a restart do not count
   const fresh = new Date(Date.now() - STALE_GENERATION_MS).toISOString();
   const { count } = await supabase.from('tcf_exams').select('id', { count: 'exact', head: true })
-    .eq('band', band).or(`status.eq.ready,and(status.eq.generating,created_at.gt.${fresh})`);
+    .eq('band', band).or(`and(status.eq.ready,${CURRENT_FORMAT}),and(status.eq.generating,created_at.gt.${fresh})`);
   if ((count ?? 0) < 3 && generating.size < 2) await createExam(band, []);
 }
 
@@ -120,7 +123,8 @@ async function chooseExam(userId: string, session: Session) {
   // Reuse a stored exam this member has never seen. Targeted sessions prefer
   // one built around the same weak points.
   const { data: ready } = await supabase.from('tcf_exams').select('id, focus, times_taken, status, created_at')
-    .eq('band', band).in('status', ['ready', 'generating']).order('created_at', { ascending: false }).limit(50);
+    .eq('band', band).or(`and(status.eq.ready,${CURRENT_FORMAT}),status.eq.generating`)
+    .order('created_at', { ascending: false }).limit(50);
   const fresh = (ready ?? []).filter(e => !takenIds.has(e.id)
     && (e.status === 'ready' || Date.now() - Date.parse(e.created_at) < STALE_GENERATION_MS));
   const score = (e: { focus: string[]; status: string; times_taken: number }) =>
@@ -179,8 +183,8 @@ async function saveSections(attempt: AttemptRow, extra: Record<string, unknown> 
 /** Questions as the candidate may see them: no answer, no transcript, no explanation. */
 function publicItems(content: ExamContent, key: SectionKey) {
   if (key === 'writing') return content.writing;
-  return (content[key] as McqItem[]).map(({ id, level, context, passage, question, options }) =>
-    ({ id, level, context, ...(passage ? { passage } : {}), question, options }));
+  return (content[key] as McqItem[]).map(({ id, group, level, context, passage, question, options }) =>
+    ({ id, ...(group ? { group } : {}), level, context, ...(passage ? { passage } : {}), question, options }));
 }
 
 async function attemptView(attempt: AttemptRow) {
@@ -315,10 +319,12 @@ export const tcfService = {
     const item = exam.content?.listening.find(i => i.id === itemId);
     if (!item) throw Errors.notFound('Recording');
 
-    let path = exam.content!.audio?.[itemId];
+    // Grouped exams: every question of a document shares one recording
+    const key = item.group ?? item.id;
+    let path = exam.content!.audio?.[key];
     if (!path) {
-      path = await recordListening(exam.id, item);
-      await saveAudioPaths(exam.id, { [itemId]: path });
+      path = await recordListening(exam.id, key, exam.content!.scripts?.[key] ?? item.transcript ?? '');
+      await saveAudioPaths(exam.id, { [key]: path });
     }
     const { data, error } = await supabase.storage.from(AUDIO_BUCKET).createSignedUrl(path, 60 * 60);
     if (error || !data) throw Errors.internal(error?.message ?? 'audio link failed');

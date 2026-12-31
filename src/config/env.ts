@@ -44,6 +44,9 @@ const schema = z.object({
   JOBS_SECRET:           z.string().min(16).optional(),
   // Shown as the sender name in emails
   APP_NAME:              z.string().default('GHAFRA'),
+  // Google Cloud Text-to-Speech (natural multi-voice TCF listening audio).
+  // Without it the TCF falls back to the basic single voice.
+  GOOGLE_TTS_API_KEY:    z.string().optional(),
   // Public website: Stripe Checkout returns donors here
   WEBSITE_URL:           z.string().url().default('https://www.ghafra.com'),
   // Comma-separated emails with full TCF access without dues (staff/testing)

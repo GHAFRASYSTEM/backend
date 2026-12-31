@@ -3,17 +3,20 @@
 // (four options, one valid answer) and its options are shuffled so the
 // correct answer is not always A.
 
-import { callGroqForJSON, basicTTS } from '../french-ai/french-ai.service';
+import { callGroqForJSON } from '../french-ai/french-ai.service';
 import { supabase } from '../../config/supabase';
 import {
-  GRAMMAR_TOPICS, LISTENING_KINDS, READING_KINDS, THEMES, WRITING_WORDS, levelPlan,
+  EXAM_FORMAT, GRAMMAR_TOPICS, GROUP_SIZES, LISTENING_KINDS, READING_KINDS, THEMES, WRITING_WORDS, levelPlan,
   type Band, type Level, type McqSectionKey,
 } from './tcf.constants';
+import { speakTurns, transcriptOf, type Gender, type Turn } from './tcf.voices';
 
 export const AUDIO_BUCKET = 'tcf-audio';
 
 export interface McqItem {
   id:          string;
+  /** Listening/reading: questions sharing one recording or text have the same group. */
+  group?:      string;
   level:       Level;
   /** listening/reading: document type; structures: grammar topic */
   topic:       string;
@@ -41,14 +44,18 @@ export interface WritingTask {
 }
 
 export interface ExamContent {
+  /** 2 = grouped documents (see EXAM_FORMAT); missing on older exams. */
+  version?:   number;
   band:       Band;
   focus:      string[];
   listening:  McqItem[];
   structures: McqItem[];
   reading:    McqItem[];
   writing:    WritingTask[];
-  /** listening item id -> storage path of its recording */
+  /** recording key (group id, or item id on older exams) -> storage path */
   audio:      Record<string, string>;
+  /** listening group id -> who says what, for the multi-voice recording */
+  scripts?:   Record<string, Turn[]>;
 }
 
 const BATCH = { listening: 5, structures: 6, reading: 5 } as const;
@@ -181,6 +188,150 @@ Return {"items":[{"context","question","options":[4],"answer","explanation","top
   };
 }
 
+// ── Listening and reading: a few documents, several questions each ──────────
+
+interface RawGroup {
+  context?: string;
+  passage?: string;
+  speakers?: { name?: string; gender?: string }[];
+  turns?: { speaker?: string; text?: string }[];
+  items?: RawItem[];
+}
+
+type GroupSection = 'listening' | 'reading';
+interface GroupSpec { levels: Level[]; kind: string; theme: string; names: { f: string[]; m: string[] } }
+
+const FIRST_NAMES = {
+  f: ['Camille', 'Léa', 'Manon', 'Chloé', 'Inès', 'Sarah', 'Julie', 'Nathalie', 'Sophie', 'Amina', 'Élodie', 'Margaux',
+      'Isabelle', 'Lucie', 'Pauline', 'Fatou', 'Hélène', 'Agathe', 'Yasmine', 'Céline', 'Anaïs', 'Mathilde', 'Nadia', 'Valérie'],
+  m: ['Thomas', 'Hugo', 'Antoine', 'Karim', 'Julien', 'Mathieu', 'Nicolas', 'Olivier', 'Baptiste', 'Mehdi', 'Louis', 'Théo',
+      'Romain', 'Pierre', 'Yanis', 'Kofi', 'Laurent', 'Vincent', 'Sébastien', 'Adrien', 'Rémi', 'Bruno', 'Samuel', 'François'],
+};
+
+/** Longest recording (words) accepted at each stage: two listens must fit the 25 minutes. */
+const MAX_WORDS = [140, 230, 290];
+
+const top = (levels: Level[]) => levels[levels.length - 1];
+const band3 = (l: Level) => (l === 'A1' || l === 'A2' ? 0 : l === 'B1' || l === 'B2' ? 1 : 2);
+
+function groupPrompt(section: GroupSection, spec: GroupSpec) {
+  const n = spec.levels.length;
+  const level = top(spec.levels);
+  const q = `"items": exactly ${n} questions about this document, in the order the information appears, easiest first, at these CEFR levels: ${spec.levels.join(', ')}.
+- Each question targets a DIFFERENT part or idea of the document (main idea, a detail, an intention, an opinion, an implication, a word in context…). Never two questions on the same point.
+- A question must be impossible to answer without the document.
+- Each item: {"question","options":[4],"answer","explanation"}.`;
+
+  if (section === 'listening') {
+    const words = ['70–110', '130–190', '170–240'][band3(level)];
+    return {
+      system: `${COMMON_RULES}
+SECTION: Compréhension orale. ONE recording followed by ${n} questions.
+- "context": one short French sentence telling the candidate what they will hear (e.g. "Vous allez entendre une conversation entre deux collègues."). Never reveal the content.
+- "speakers": 1 to 3 people, each {"name","gender"} with gender "f" or "m". Announcements, news, lectures and voicemails have ONE speaker; conversations and interviews have 2–3, of mixed genders when natural. Use ONLY these first names (or a role such as "Journaliste", "Agent SNCF"): women ${spec.names.f.join(', ')}; men ${spec.names.m.join(', ')}.
+- "turns": the recording as spoken, in order: [{"speaker": name from "speakers", "text"}]. Natural spoken French from France (at B1+ include hesitations, reformulations, interruptions). STRICTLY ${words} words in total — never longer.
+${q}
+Return {"context","speakers":[…],"turns":[…],"items":[…]}.`,
+      user: `Recording type: ${spec.kind}. Theme: ${spec.theme}. Recording level: ${level}.`,
+    };
+  }
+
+  const words = ['100–160', '170–250', '230–320'][band3(level)];
+  return {
+    system: `${COMMON_RULES}
+SECTION: Compréhension écrite. ONE written document followed by ${n} questions.
+- "passage": the full document, formatted like the real thing (email headers, ad layout, article title…). ${words} words.
+- "context": short French instruction, e.g. "Lisez cet article puis répondez aux questions."
+${q}
+Return {"context","passage","items":[…]}.`,
+    user: `Document type: ${spec.kind}. Theme: ${spec.theme}. Document level: ${level}.`,
+  };
+}
+
+/** The recording's turns, or null if unusable. */
+function cleanTurns(raw: RawGroup): Turn[] | null {
+  const genders = new Map<string, Gender>();
+  for (const sp of raw.speakers ?? []) {
+    if (sp?.name?.trim()) genders.set(sp.name.trim(), sp.gender?.toLowerCase().startsWith('m') ? 'm' : 'f');
+  }
+  const turns = (raw.turns ?? [])
+    .filter(t => typeof t?.text === 'string' && t.text.trim())
+    .map(t => {
+      const speaker = (t.speaker ?? '').trim() || [...genders.keys()][0] || 'Voix';
+      return { speaker, gender: genders.get(speaker) ?? 'f', text: t.text!.trim() };
+    });
+  const words = turns.reduce((n, t) => n + t.text.split(/\s+/).length, 0);
+  return turns.length && words >= 40 ? turns : null;
+}
+
+function groupProblem(raw: RawGroup, section: GroupSection, n: number, maxWords = Infinity): string | null {
+  if (!raw || typeof raw.context !== 'string') return 'no context';
+  if (section === 'listening') {
+    const turns = cleanTurns(raw);
+    if (!turns) return 'no recording';
+    const words = turns.reduce((k, t) => k + t.text.split(/\s+/).length, 0);
+    if (words > maxWords) return `recording too long (${words} words)`;
+  }
+  if (section === 'reading' && (typeof raw.passage !== 'string' || raw.passage.trim().length < 200)) return 'no passage';
+  if (!Array.isArray(raw.items) || raw.items.length !== n) return `${raw.items?.length ?? 0}/${n} questions`;
+  for (const item of raw.items) {
+    const p = itemProblem(item, 'structures');
+    if (p) return p;
+  }
+  return null;
+}
+
+export interface GroupedSection { items: McqItem[]; scripts: Record<string, Turn[]> }
+
+async function generateGrouped(section: GroupSection, band: Band): Promise<GroupedSection> {
+  const levels = levelPlan(band, section);
+  const kinds = shuffle([...(section === 'listening' ? LISTENING_KINDS : READING_KINDS)]);
+  const themes = shuffle([...THEMES]);
+  const prefix = section === 'listening' ? 'L' : 'R';
+
+  // Different people in every recording
+  const women = shuffle(FIRST_NAMES.f), men = shuffle(FIRST_NAMES.m);
+  let from = 0;
+  const specs: (GroupSpec & { first: number })[] = GROUP_SIZES[section].map((size, g) => {
+    const spec = {
+      levels: levels.slice(from, from + size), kind: kinds[g % kinds.length], theme: themes[g % themes.length], first: from,
+      names: { f: women.slice(g * 3, g * 3 + 3), m: men.slice(g * 3, g * 3 + 3) },
+    };
+    from += size;
+    return spec;
+  });
+
+  const groups = await pool(specs.map((spec, g) => async () => {
+    const groupId = `${prefix}G${g + 1}`;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const { system, user } = groupPrompt(section, spec);
+      const raw = await aiJson<RawGroup>(system, user, { temperature: 0.9, max_tokens: 7000 });
+      // Accept a slightly long recording on the last try rather than fail the exam
+      const maxWords = attempt < 4 ? MAX_WORDS[band3(top(spec.levels))] : Infinity;
+      const problem = groupProblem(raw, section, spec.levels.length, maxWords);
+      if (problem) {
+        console.warn(`[tcf] ${section} ${groupId} attempt ${attempt}: ${problem}`);
+        continue;
+      }
+      const turns = section === 'listening' ? cleanTurns(raw)! : null;
+      const items = raw.items!.map((item, k) => ({
+        ...finalize(
+          { ...item, context: raw.context, ...(turns ? { transcript: transcriptOf(turns) } : { passage: raw.passage }) },
+          `${prefix}${spec.first + k + 1}`, spec.levels[k], spec.kind,
+        ),
+        group: groupId,
+      }));
+      return { groupId, items, turns };
+    }
+    throw new Error(`Could not generate ${section} ${groupId}`);
+  }), 3);
+
+  return {
+    items: groups.flatMap(g => g.items),
+    scripts: Object.fromEntries(groups.filter(g => g.turns).map(g => [g.groupId, g.turns!])),
+  };
+}
+
 export async function generateSection(section: McqSectionKey, band: Band, focus: string[]): Promise<McqItem[]> {
   const levels = levelPlan(band, section);
   const themes = shuffle([...THEMES]);
@@ -282,15 +433,21 @@ function task3Instructions(question: string) {
     `vous présentez brièvement les deux points de vue, vous les comparez, puis vous donnez et justifiez votre propre opinion.`;
 }
 
-/** What the TTS reads: the dialogue without the turn dashes. */
-function speakable(transcript: string): string {
-  return transcript.split('\n').map(l => l.replace(/^\s*[—–-]\s*/, '').trim()).filter(Boolean).join(' … ');
+/** Older exams: a plain transcript, dialogue turns starting with "— ". */
+function turnsFromTranscript(transcript: string): Turn[] {
+  const lines = transcript.split('\n').map(l => l.trim()).filter(Boolean);
+  const dialogue = lines.length > 1 && lines.every(l => /^[—–-]/.test(l));
+  return lines.map((l, i) => ({
+    speaker: dialogue ? (i % 2 ? 'B' : 'A') : 'A',
+    gender: (dialogue && i % 2 ? 'm' : 'f') as Gender,
+    text: l.replace(/^\s*[—–-]\s*/, ''),
+  }));
 }
 
-/** Records one listening item and stores it; returns the storage path. */
-export async function recordListening(examId: string, item: McqItem): Promise<string> {
-  const path = `${examId}/${item.id}.mp3`;
-  const audio = await basicTTS(speakable(item.transcript ?? ''));
+/** Records one listening document and stores it; returns the storage path. */
+export async function recordListening(examId: string, key: string, script: Turn[] | string): Promise<string> {
+  const path = `${examId}/${key}.mp3`;
+  const audio = await speakTurns(typeof script === 'string' ? turnsFromTranscript(script) : script);
   const { error } = await supabase.storage.from(AUDIO_BUCKET).upload(path, audio, { contentType: 'audio/mpeg', upsert: true });
   if (error) throw new Error(`audio upload failed: ${error.message}`);
   return path;
@@ -301,23 +458,27 @@ export async function generateExam(examId: string, band: Band, focus: string[]):
   const started = Date.now();
   try {
     const [listening, structures, reading, writing] = await Promise.all([
-      generateSection('listening', band, focus),
+      generateGrouped('listening', band),
       generateSection('structures', band, focus),
-      generateSection('reading', band, focus),
+      generateGrouped('reading', band),
       generateWriting(band),
     ]);
-    const content: ExamContent = { band, focus, listening, structures, reading, writing, audio: {} };
+    const content: ExamContent = {
+      version: EXAM_FORMAT, band, focus,
+      listening: listening.items, structures, reading: reading.items, writing,
+      audio: {}, scripts: listening.scripts,
+    };
 
     // Members can start as soon as the questions exist; any recording that
-    // is not ready yet is made on demand when its question is reached.
+    // is not ready yet is made on demand when its document is reached.
     await supabase.from('tcf_exams')
       .update({ status: 'ready', content, ready_at: new Date().toISOString(), error: null })
       .eq('id', examId);
     console.log(`[tcf] exam ${examId} ready in ${Math.round((Date.now() - started) / 1000)}s`);
 
-    for (const item of listening) {
-      try { content.audio[item.id] = await recordListening(examId, item); }
-      catch (err: any) { console.warn(`[tcf] audio ${item.id} failed:`, err?.message ?? err); }
+    for (const [key, turns] of Object.entries(listening.scripts)) {
+      try { content.audio[key] = await recordListening(examId, key, turns); }
+      catch (err: any) { console.warn(`[tcf] audio ${key} failed:`, err?.message ?? err); }
     }
     await saveAudioPaths(examId, content.audio);
   } catch (err: any) {
@@ -334,3 +495,5 @@ export async function saveAudioPaths(examId: string, paths: Record<string, strin
   content.audio = { ...(content.audio ?? {}), ...paths };
   await supabase.from('tcf_exams').update({ content }).eq('id', examId);
 }
+
+export const __test = { generateGrouped, cleanTurns, groupProblem, turnsFromTranscript };
