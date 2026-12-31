@@ -211,7 +211,7 @@ Return {"reviews":[{"ok":true|false,"problem":"short reason in English, empty if
 interface Reviewable { level: Level; question: string; options: string[]; answer: number; document?: string }
 
 /** Indexes of the questions the examiner rejects (none if the review itself fails). */
-async function rejected(questions: Reviewable[], tag: string): Promise<number[]> {
+export async function rejected(questions: Reviewable[], tag: string): Promise<number[]> {
   const doc = questions[0]?.document;
   const body = (doc ? `DOCUMENT:\n${doc}\n\n` : '') + questions.map((q, i) =>
     `${i + 1}. [${q.level}] ${q.question}\n${q.options.map((o, k) => `   ${'ABCD'[k]}. ${o}`).join('\n')}\n   KEY: ${'ABCD'[q.answer]}`).join('\n\n');

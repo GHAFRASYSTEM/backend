@@ -3,6 +3,7 @@ import multer from 'multer';
 import { requireAuth } from '../../middleware/auth.middleware';
 import * as FrenchAIController from './french-ai.controller';
 import { logPractice } from './french-ai.service';
+import labRouter from './lab/lab.router';
 
 const router = Router();
 
@@ -25,13 +26,17 @@ const upload = multer({
 router.use((req, res, next) => {
   if (req.method === 'POST') {
     res.on('finish', () => {
-      if (res.statusCode < 400 && req.user) {
+      // Replaying audio is not a new activity
+      if (res.statusCode < 400 && req.user && req.path !== '/lab/speak') {
         logPractice(req.user.id, req.path.replace(/^\//, '') || 'tutor').catch(() => {});
       }
     });
   }
   next();
 });
+
+/** /french-ai/lab/* — TCF learning lab (dictation, writing, reading, vocabulary) */
+router.use('/lab', labRouter);
 
 /** GET /french-ai/progress — streak + last 7 days */
 router.get('/progress', requireAuth, FrenchAIController.progress);
