@@ -2,6 +2,7 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
 import { requireAuth } from '../../middleware/auth.middleware';
+import { requireRole } from '../../middleware/role.middleware';
 import { ok, created } from '../../shared/response';
 import { tcfService } from './tcf.service';
 
@@ -63,6 +64,12 @@ router.post('/attempts/:id/sections/:section/submit', wrap(async (req, res) => {
   const { id, section } = SectionParams.parse(req.params);
   const { answers } = SubmitBody.parse(req.body ?? {});
   return ok(res, await tcfService.submitSection(uid(req), id, section, answers));
+}));
+
+/** GET /tcf/admin/item-stats — admins: how each question performs on real answers */
+router.get('/admin/item-stats', requireRole('admin'), wrap(async (req, res) => {
+  const limit = z.coerce.number().int().min(1).max(500).default(100).parse(req.query.limit ?? undefined);
+  return ok(res, await tcfService.itemStats(limit));
 }));
 
 /** GET /tcf/attempts/:id/audio/:item — signed link to a listening recording */

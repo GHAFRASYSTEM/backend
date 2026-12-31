@@ -12,7 +12,7 @@ export type SectionKey = McqSectionKey | 'writing';
 export const SECTIONS: { key: SectionKey; title: string; titleEn: string; minutes: number; count: number }[] = [
   { key: 'listening',  title: 'Compréhension orale',                   titleEn: 'Listening comprehension', minutes: 25, count: 29 },
   { key: 'structures', title: 'Maîtrise des structures de la langue',  titleEn: 'Grammar and vocabulary',  minutes: 15, count: 18 },
-  { key: 'reading',    title: 'Compréhension écrite',                  titleEn: 'Reading comprehension',   minutes: 20, count: 29 },
+  { key: 'reading',    title: 'Compréhension écrite',                  titleEn: 'Reading comprehension',   minutes: 45, count: 29 },
   { key: 'writing',    title: 'Expression écrite',                     titleEn: 'Written expression',      minutes: 60, count: 3 },
 ];
 

@@ -10,6 +10,7 @@ import {
   type Band, type Level, type McqSectionKey,
 } from './tcf.constants';
 import { speakTurns, transcriptOf, type Gender, type Turn } from './tcf.voices';
+import { OFFICIAL_FORMAT, STRUCTURES_ITEM_TYPES, cefrGuide } from './tcf.reference';
 
 export const AUDIO_BUCKET = 'tcf-audio';
 
@@ -116,7 +117,8 @@ You write questions for the TCF Tout Public (Test de Connaissance du Français) 
 - The difficulty must match the CEFR level given for each item precisely (A1 very simple and concrete … C2 implicit, nuanced, idiomatic, abstract).
 - Do not reuse names, places or situations across items. Never copy real exam questions.
 - "answer" is the 0-based index of the correct option in "options".
-- "explanation" is 1–2 sentences in ENGLISH explaining why the answer is right (for the results page).`;
+- "explanation" is 1–2 sentences in ENGLISH explaining why the answer is right (for the results page).
+${OFFICIAL_FORMAT}`;
 
 interface RawItem {
   context?: string; transcript?: string; passage?: string; question?: string;
@@ -179,13 +181,49 @@ Return {"items":[{"context","passage","question","options":[4],"answer","explana
 
   return {
     system: `${COMMON_RULES}
-SECTION: Maîtrise des structures de la langue. Each item is a short realistic sentence or mini-dialogue with a gap "_____" (or a sentence to complete/transform), testing the grammar or vocabulary point given.
+SECTION: Maîtrise des structures de la langue. Each item is a short realistic sentence or mini-dialogue testing the grammar or vocabulary point given.
+${STRUCTURES_ITEM_TYPES}
+- Calibrate each item to its level using these CEFR descriptors:
+${cefrGuide('structures', specs.map(x => x.level))}
 - "question": the sentence(s) with the gap, set in a real-life situation, not an isolated rule.
 - "context": "Choisissez la bonne réponse."
 - "topic": the point tested, copied from the request.
+- GAP RULES: the gap "_____" replaces exactly the words each option supplies — no word before or after the gap may duplicate or clash with an option (never "___ le centre" with options ending in "du"). Read the full sentence with EACH option inserted: exactly one must be grammatical AND natural; the others must be clearly wrong, not just less usual. Avoid gaps where several tenses or determiners would be acceptable (e.g. "le"/"un", "a"/"avait") unless the context rules them out explicitly.
+- Never print the answer in the sentence (no "(les)" hints); only an infinitive in brackets for a verb to conjugate.
 Return {"items":[{"context","question","options":[4],"answer","explanation","topic"}]} in the same order as requested.`,
     user: `Write these ${specs.length} grammar/vocabulary items, in order:\n${list}`,
   };
+}
+
+// ── Second opinion: a strict examiner checks every question before it is kept ─
+
+const REVIEW_SYSTEM = `You are a strict TCF examiner from France Éducation international reviewing draft multiple-choice questions written by a colleague. Native-level French. Be severe: a flawed question is worse than no question.
+Method: for every question, silently rebuild the full sentence with EACH of the four options inserted in the gap and read it as a native speaker would.
+A question FAILS if ANY of these is true:
+- the keyed answer is not correct, or is not the ONLY correct/acceptable option (two options both acceptable = FAIL, e.g. "le"/"un" or "a"/"avait" both fitting);
+- inserting an option produces broken French around the gap (e.g. "du le", doubled articles);
+- the sentence gives the answer away (e.g. the expected pronoun in brackets);
+- an option is not real, correctly spelled French (garbled forms, repeated words, invented words) — except deliberate errors in a "spot the mistake" question;
+- the question is ambiguous, answerable without the document, or depends on trivia;
+- it is grossly off its stated CEFR level.
+Return {"reviews":[{"ok":true|false,"problem":"short reason in English, empty if ok"}]} — one review per question, same order.`;
+
+interface Reviewable { level: Level; question: string; options: string[]; answer: number; document?: string }
+
+/** Indexes of the questions the examiner rejects (none if the review itself fails). */
+async function rejected(questions: Reviewable[], tag: string): Promise<number[]> {
+  const doc = questions[0]?.document;
+  const body = (doc ? `DOCUMENT:\n${doc}\n\n` : '') + questions.map((q, i) =>
+    `${i + 1}. [${q.level}] ${q.question}\n${q.options.map((o, k) => `   ${'ABCD'[k]}. ${o}`).join('\n')}\n   KEY: ${'ABCD'[q.answer]}`).join('\n\n');
+  try {
+    const res = await aiJson<{ reviews?: { ok?: boolean; problem?: string }[] }>(REVIEW_SYSTEM, body, { temperature: 0, max_tokens: 3000 });
+    const bad = (res?.reviews ?? []).map((r, i) => (r?.ok === false ? i : -1)).filter(i => i >= 0 && i < questions.length);
+    if (bad.length) console.warn(`[tcf] review ${tag}: rejected ${bad.map(i => `#${i + 1} (${res!.reviews![i].problem ?? ''})`).join('; ')}`);
+    return bad;
+  } catch (err: any) {
+    console.warn(`[tcf] review ${tag} skipped:`, err?.message ?? err);
+    return [];
+  }
 }
 
 // ── Listening and reading: a few documents, several questions each ──────────
@@ -218,6 +256,8 @@ function groupPrompt(section: GroupSection, spec: GroupSpec) {
   const n = spec.levels.length;
   const level = top(spec.levels);
   const q = `"items": exactly ${n} questions about this document, in the order the information appears, easiest first, at these CEFR levels: ${spec.levels.join(', ')}.
+- Calibrate each question to its level using these CEFR descriptors:
+${cefrGuide(section, spec.levels)}
 - Each question targets a DIFFERENT part or idea of the document (main idea, a detail, an intention, an opinion, an implication, a word in context…). Never two questions on the same point.
 - A question must be impossible to answer without the document.
 - Each item: {"question","options":[4],"answer","explanation"}.`;
@@ -314,6 +354,14 @@ async function generateGrouped(section: GroupSection, band: Band): Promise<Group
         continue;
       }
       const turns = section === 'listening' ? cleanTurns(raw)! : null;
+      // The last try is kept as is rather than failing the whole exam
+      if (attempt < 4) {
+        const document = turns ? transcriptOf(turns) : raw.passage!;
+        const bad = await rejected(raw.items!.map((it, k) => ({
+          level: spec.levels[k], question: it.question!, options: it.options!, answer: it.answer as number, document,
+        })), `${section} ${groupId}`);
+        if (bad.length) continue;
+      }
       const items = raw.items!.map((item, k) => ({
         ...finalize(
           { ...item, context: raw.context, ...(turns ? { transcript: transcriptOf(turns) } : { passage: raw.passage }) },
@@ -367,11 +415,17 @@ export async function generateSection(section: McqSectionKey, band: Band, focus:
       const res = await aiJson<{ items?: RawItem[] }>(system, user, { temperature: 0.9, max_tokens: 7000 });
       const items = res?.items ?? [];
       const problems: string[] = [];
+      const fresh: number[] = [];
       missing.forEach(({ spec, k }, j) => {
         const problem = items[j] ? itemProblem(items[j], section) : 'missing';
         if (problem) { problems.push(problem); return; }
         done[k] = finalize(items[j], `${section[0].toUpperCase()}${b * size + k + 1}`, spec.level, spec.topic);
+        fresh.push(k);
       });
+      if (attempt < 4 && fresh.length) {
+        const bad = await rejected(fresh.map(k => ({ ...done[k]!, document: done[k]!.passage ?? done[k]!.transcript })), `${section} batch ${b + 1}`);
+        for (const i of bad) { done[fresh[i]] = null; problems.push('rejected by review'); }
+      }
       if (problems.length) console.warn(`[tcf] ${section} batch ${b + 1} attempt ${attempt}: ${problems.length} redo (${problems.join(', ')})`);
     }
     if (done.some(d => !d)) throw new Error(`Could not generate ${section} batch ${b + 1}`);

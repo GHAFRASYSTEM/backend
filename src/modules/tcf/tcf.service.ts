@@ -17,6 +17,7 @@ import {
   EXAM_FORMAT, GRACE_MS, LEVELS, MCQ_SECTIONS, SECTIONS, UNOFFICIAL_NOTICE,
   type Band, type Level, type McqSectionKey, type SectionKey, type Session,
 } from './tcf.constants';
+import { flaggedItems, recordResponses } from './tcf.quality';
 import {
   AUDIO_BUCKET, aiJson, generateExam, recordListening, saveAudioPaths,
   type ExamContent, type McqItem, type WritingTask,
@@ -90,7 +91,8 @@ async function topUpPool(band: Band) {
   // Exams stuck in 'generating' after a restart do not count
   const fresh = new Date(Date.now() - STALE_GENERATION_MS).toISOString();
   const { count } = await supabase.from('tcf_exams').select('id', { count: 'exact', head: true })
-    .eq('band', band).or(`and(status.eq.ready,${CURRENT_FORMAT}),and(status.eq.generating,created_at.gt.${fresh})`);
+    .eq('band', band).is('retired_at', null)
+    .or(`and(status.eq.ready,${CURRENT_FORMAT}),and(status.eq.generating,created_at.gt.${fresh})`);
   if ((count ?? 0) < 3 && generating.size < 2) await createExam(band, []);
 }
 
@@ -123,7 +125,7 @@ async function chooseExam(userId: string, session: Session) {
   // Reuse a stored exam this member has never seen. Targeted sessions prefer
   // one built around the same weak points.
   const { data: ready } = await supabase.from('tcf_exams').select('id, focus, times_taken, status, created_at')
-    .eq('band', band).or(`and(status.eq.ready,${CURRENT_FORMAT}),status.eq.generating`)
+    .eq('band', band).is('retired_at', null).or(`and(status.eq.ready,${CURRENT_FORMAT}),status.eq.generating`)
     .order('created_at', { ascending: false }).limit(50);
   const fresh = (ready ?? []).filter(e => !takenIds.has(e.id)
     && (e.status === 'ready' || Date.now() - Date.parse(e.created_at) < STALE_GENERATION_MS));
@@ -242,6 +244,9 @@ async function attemptView(attempt: AttemptRow) {
 }
 
 export const tcfService = {
+  /** Admins: question statistics and the questions flagged as flawed. */
+  itemStats: (limit?: number) => flaggedItems(limit),
+
   async start(user: TcfUser, session: Session) {
     await assertAccess(user, session);
     const userId = user.id;
@@ -561,6 +566,11 @@ Return {"summary": 2–3 sentences, "strengths": exactly 3, "weaknesses": exactl
   await supabase.from('tcf_attempts')
     .update({ status: 'completed', results, completed_at: new Date().toISOString() })
     .eq('id', attempt.id);
+
+  // Measure the questions on real answers (in the background; never blocks results)
+  void recordResponses(attempt.id, exam.id, c, {
+    listening: ans('listening'), structures: ans('structures'), reading: ans('reading'),
+  });
 }
 
 export { SECTIONS };
