@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { requireAuth } from '../../../middleware/auth.middleware';
 import { ok } from '../../../shared/response';
 import * as Lab from './lab.service';
+import * as Learn from './lab.learn';
+import { catalog } from './lab.catalog';
 
 const router = Router();
 router.use(requireAuth);
@@ -76,6 +78,36 @@ router.post('/vocab-quiz', wrap(async (req, res) => {
     formats: z.array(z.enum(formats)).max(12).default([]),
   }).parse(req.body);
   return ok(res, await Lab.vocabQuiz(b.level, b.formats, b.theme));
+}));
+
+/** GET /lab/catalog?level=B1 — grammar topics, flashcard decks and situations offered at this level */
+router.get('/catalog', wrap(async (req, res) => {
+  const level = Level.parse(req.query.level);
+  return ok(res, catalog(level));
+}));
+
+/** POST /lab/grammar/lesson — a full lesson with exercises, written for the level */
+router.post('/grammar/lesson', wrap(async (req, res) => {
+  const b = z.object({ level: Level, topic: z.string().trim().min(1).max(60) }).parse(req.body);
+  return ok(res, await Learn.grammarLesson(b.level, b.topic));
+}));
+
+/** POST /lab/reconstruct — 8 sentences to rebuild */
+router.post('/reconstruct', wrap(async (req, res) => {
+  const b = z.object({ level: Level, mode: z.enum(['words', 'fragments', 'mixed']).default('mixed') }).parse(req.body);
+  return ok(res, await Learn.reconstructSet(b.level, b.mode));
+}));
+
+/** POST /lab/situation — an interactive real-life situation */
+router.post('/situation', wrap(async (req, res) => {
+  const b = z.object({ level: Level, setting: z.string().trim().min(1).max(40) }).parse(req.body);
+  return ok(res, await Learn.situation(b.level, b.setting));
+}));
+
+/** POST /lab/flashcards/deck — 12 cards for a theme at the level */
+router.post('/flashcards/deck', wrap(async (req, res) => {
+  const b = z.object({ level: Level, theme: z.string().trim().min(1).max(40) }).parse(req.body);
+  return ok(res, await Learn.flashDeck(b.level, b.theme));
 }));
 
 /** POST /lab/log — records offline practice (grammar, reconstruction…) so it counts for the streak */

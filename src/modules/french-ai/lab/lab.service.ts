@@ -14,7 +14,7 @@ import type { Level } from '../../tcf/tcf.constants';
 export type Cefr = Level;
 const LEVELS: Cefr[] = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
 
-const STYLE = `
+export const STYLE = `
 - Authentic, natural, grammatically perfect French from France. Register suits the situation (familier, courant, soutenu).
 - Everything the learner reads is in French; explanations for the learner are in clear ENGLISH (the app's learners are English speakers).
 - Never invent rules. If a usage is debated or both forms are acceptable, do not build a question on it.`;
@@ -32,22 +32,22 @@ const cefrOf = (v: unknown): string => {
   if (!below) return m;
   return m === 'A1' ? 'A1 non atteint' : LEVELS[LEVELS.indexOf(m) - 1];
 };
-const pick = <T,>(list: readonly T[]) => list[Math.floor(Math.random() * list.length)];
-const wordsIn = (t: string) => (t.trim().match(/[\p{L}\p{N}'’-]+/gu) ?? []).length;
-const str = (v: unknown, max = 4000) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-const strList = (v: unknown, n = 8, max = 400) => (Array.isArray(v) ? v.map(x => str(x, max)).filter(Boolean).slice(0, n) : []);
+export const pick = <T,>(list: readonly T[]) => list[Math.floor(Math.random() * list.length)];
+export const wordsIn = (t: string) => (t.trim().match(/[\p{L}\p{N}'’-]+/gu) ?? []).length;
+export const str = (v: unknown, max = 4000) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+export const strList = (v: unknown, n = 8, max = 400) => (Array.isArray(v) ? v.map(x => str(x, max)).filter(Boolean).slice(0, n) : []);
 
 // ── Cache (table french_lab_cache; works without it, just never reuses) ───
 
 const REUSE_POOL = 12;     // once this many are stored for a key, mostly reuse
 const REUSE_SHARE = 0.65;
 
-async function cached<T>(kind: string, level: Cefr, variant: string, make: () => Promise<T>): Promise<T> {
+export async function cached<T>(kind: string, level: Cefr, variant: string, make: () => Promise<T>, reuse: { pool?: number; share?: number } = {}): Promise<T> {
   try {
     const { data } = await supabase.from('french_lab_cache').select('id, payload')
       .eq('kind', kind).eq('level', level).eq('variant', variant)
       .order('created_at', { ascending: false }).limit(60);
-    if (data && data.length >= REUSE_POOL && Math.random() < REUSE_SHARE) {
+    if (data && data.length >= (reuse.pool ?? REUSE_POOL) && Math.random() < (reuse.share ?? REUSE_SHARE)) {
       const row = pick(data);
       supabase.rpc('french_lab_served', { p_id: row.id }).then(() => {}, () => {});
       return row.payload as T;
@@ -60,7 +60,7 @@ async function cached<T>(kind: string, level: Cefr, variant: string, make: () =>
 }
 
 /** Tries a generator up to `tries` times until the validator accepts. */
-async function generate<R, T>(tag: string, tries: number, call: () => Promise<R>, accept: (raw: R, attempt: number) => Promise<T | string>): Promise<T> {
+export async function generate<R, T>(tag: string, tries: number, call: () => Promise<R>, accept: (raw: R, attempt: number) => Promise<T | string>): Promise<T> {
   let last = '';
   for (let attempt = 1; attempt <= tries; attempt++) {
     const raw = await call();
@@ -74,10 +74,39 @@ async function generate<R, T>(tag: string, tries: number, call: () => Promise<R>
 
 // ── Multiple-choice validation shared by reading and vocabulary ──────────
 
-interface RawMcq { question?: string; options?: unknown; answer?: unknown; explanation?: string; why?: unknown }
+export interface RawMcq { question?: string; options?: unknown; answer?: unknown; explanation?: string; why?: unknown }
 interface Mcq { question: string; options: string[]; answer: number }
 
-function mcqProblem(q: RawMcq): string | null {
+/** The model names the correct option by its text (far more reliable than an index). */
+export function keyIndex(options: unknown, answer: unknown): number {
+  if (!Array.isArray(options)) return -1;
+  const norm = (v: unknown) => String(v ?? '').normalize('NFC').toLowerCase()
+    .replace(/[’`´]/g, "'").replace(/…/g, '...').replace(/[«»"“”]/g, '').replace(/\u00a0|\u202f/g, ' ')
+    .replace(/\s+/g, ' ').trim().replace(/[.!?;,]+$/, '').trim();
+  if (typeof answer === 'number' || (typeof answer === 'string' && /^\s*\d\s*$/.test(answer))) {
+    const i = Number(answer);
+    return Number.isInteger(i) && i >= 0 && i < options.length ? i : -1;
+  }
+  if (typeof answer === 'string' && /^\s*[A-Da-d]\s*[.)]?\s*$/.test(answer)) {
+    const i = 'abcd'.indexOf(answer.trim()[0].toLowerCase());
+    return i < options.length ? i : -1;
+  }
+  const a = norm(typeof answer === 'string' ? answer.replace(/^\s*[A-Da-d][.)]\s+/, '') : answer);
+  if (!a) return -1;
+  const opts = options.map(norm);
+  const exact = opts.indexOf(a);
+  if (exact >= 0) return exact;
+  // "ne … pas (ne mange pas)" or an answer quoting the option inside a sentence
+  const inside = opts.map((o, i) => (o && (a.includes(o) || o.includes(a)) ? i : -1)).filter(i => i >= 0);
+  if (inside.length === 1) return inside[0];
+  if (inside.length > 1) {
+    const longest = inside.sort((x, y) => opts[y].length - opts[x].length);
+    if (opts[longest[0]].length > opts[longest[1]].length) return longest[0];
+  }
+  return -1;
+}
+
+export function mcqProblem(q: RawMcq): string | null {
   if (!str(q.question)) return 'no question';
   if (!Array.isArray(q.options) || q.options.length !== 4) return 'need 4 options';
   const opts = q.options.map(o => str(o, 300));
@@ -89,13 +118,13 @@ function mcqProblem(q: RawMcq): string | null {
 }
 
 /** Shuffles options so the key is not always in the same place. */
-function shuffled<T extends { options: string[]; answer: number; why?: string[] }>(q: T): T {
+export function shuffled<T extends { options: string[]; answer: number; why?: unknown }>(q: T): T {
   const order = [0, 1, 2, 3].sort(() => Math.random() - 0.5);
   return {
     ...q,
     options: order.map(i => q.options[i]),
     answer: order.indexOf(q.answer),
-    ...(q.why ? { why: order.map(i => q.why![i]) } : {}),
+    ...(Array.isArray(q.why) ? { why: order.map(i => (q.why as unknown[])[i]) } : {}),
   };
 }
 
@@ -180,7 +209,7 @@ export async function explainDictation(level: Cefr, original: string, attempt: s
   const system = `You are a patient French teacher correcting a dictation for an English-speaking ${level} learner.${STYLE}
 For each error, give the precise rule (e.g. agreement of the past participle with a preceding direct object; a/à; accent changes meaning) in 1–2 sentences of English. If the error is a simple slip with no rule, say so briefly.
 Then write ONE short drill targeting the most important rule: a French sentence with a gap "____", 4 options, exactly one correct.
-Return {"explanations":[{"expected","got","category":"spelling|accent|grammar|agreement|conjugation|punctuation|missing|extra","rule","explanation"}],"drill":{"instruction","question","options":[4],"answer":0-3,"explanation"}}.`;
+Return {"explanations":[{"expected","got","category":"spelling|accent|grammar|agreement|conjugation|punctuation|missing|extra","rule","explanation"}],"drill":{"instruction","question","options":[4],"answer" (the EXACT text of the correct option),"explanation"}}.`;
   const user = `Original:\n${original}\n\nLearner wrote:\n${attempt}\n\nErrors:\n${list}`;
 
   return generate('dictation-explain', 2,
@@ -192,9 +221,9 @@ Return {"explanations":[{"expected","got","category":"spelling|accent|grammar|ag
       }));
       const d = raw?.drill;
       let drill = null;
-      if (d && !mcqProblem(d)) {
-        const bad = await rejected([{ level, question: str(d.question), options: (d.options as string[]).map(o => str(o, 200)), answer: Number(d.answer) }], 'dictation drill');
-        if (!bad.length) drill = shuffled({ instruction: str(d.instruction, 200) || 'Choisissez la bonne réponse.', question: str(d.question), options: (d.options as string[]).map(o => str(o, 200)), answer: Number(d.answer), explanation: str(d.explanation, 600) });
+      if (d && !mcqProblem({ ...d, answer: keyIndex(d.options, d.answer) })) {
+        const bad = await rejected([{ level, question: str(d.question), options: (d.options as string[]).map(o => str(o, 200)), answer: keyIndex(d.options, d.answer) }], 'dictation drill');
+        if (!bad.length) drill = shuffled({ instruction: str(d.instruction, 200) || 'Choisissez la bonne réponse.', question: str(d.question), options: (d.options as string[]).map(o => str(o, 200)), answer: keyIndex(d.options, d.answer), explanation: str(d.explanation, 600) });
       }
       return { explanations, drill };
     });
@@ -350,14 +379,14 @@ Then 5 questions, in text order, covering these types: ${types}.
 - Four options each, one clearly correct for a careful reader; distractors plausible and SIMILAR IN LENGTH to the key (the key must not be the longest option).
 - "why": four short English explanations, one per option, saying why it is right or wrong.
 - "type": the question type in French. "vocabulary": 4–6 useful words from the text with English meanings.
-Return {"title","register","text","vocabulary":[{"word","meaning"}],"questions":[{"type","question","options":[4],"answer":0-3,"why":[4]}]}.`;
+Return {"title","register","text","vocabulary":[{"word","meaning"}],"questions":[{"type","question","options":[4],"answer" (the EXACT text of the correct option),"why":[4] (same order as the options; quote words, never "option A")}]}.`;
 
   return cached('reading', level, `${focus}|${kindIn && READING_KINDS.includes(kindIn) ? kindIn : ''}`, () => generate('reading', 4,
     () => aiJson<Record<string, any>>(system, 'Write the document and questions.', { temperature: 0.9, max_tokens: 6000 }),
     async (raw, attempt) => {
       const text = str(raw?.text, 6000);
       if (wordsIn(text) < 35) return 'text too short';
-      const qs = Array.isArray(raw?.questions) ? raw.questions as RawMcq[] : [];
+      const qs = (Array.isArray(raw?.questions) ? raw.questions as RawMcq[] : []).map(q => ({ ...q, answer: keyIndex(q.options, q.answer) }));
       if (qs.length < 5) return `${qs.length}/5 questions`;
       for (const q of qs) { const p = mcqProblem(q); if (p) return p; }
       if (qs.some(q => !Array.isArray(q.why) || (q.why as unknown[]).length !== 4)) return 'missing per-option explanations';
@@ -410,12 +439,12 @@ ${plan.map((f, i) => `${i + 1}. ${f}: ${VOCAB_FORMATS[f]}`).join('\n')}
 Theme: ${theme}.
 AMBIGUITY RULE (most important): before keeping a question, test EVERY option in the sentence. If two options are acceptable in any common register (e.g. "donc"/"si bien que", "prendre"/"rendre une décision", "le"/"un"), change the distractors until only one works. Distractors must be clearly wrong, not merely less frequent.
 For each: "prompt" (the full question in French, including the sentence and the word in «guillemets» where relevant; for "meaning" the options are in English), 4 options, one unambiguously correct, "explanation" (English: why it is right and the trap in the others), "example" (a natural French example sentence using the correct answer).
-Return {"questions":[{"format","prompt","options":[4],"answer":0-3,"explanation","example"}]} in the order above.`;
+Return {"questions":[{"format","prompt","options":[4],"answer" (the EXACT text of the correct option),"explanation" (quote words, never "option A"),"example"}]} in the order above.`;
 
   return cached('vocab', level, `${[...new Set(chosen)].sort().join(',')}|${theme}`, () => generate('vocab', 3,
     () => aiJson<{ questions?: (RawMcq & { prompt?: string; format?: string; example?: string })[] }>(system, 'Write the 10 questions.', { temperature: 0.9, max_tokens: 6000 }),
     async (raw, attempt) => {
-      const qs = (raw?.questions ?? []).map(q => ({ ...q, question: q.prompt ?? q.question }));
+      const qs = (raw?.questions ?? []).map(q => ({ ...q, question: q.prompt ?? q.question, answer: keyIndex(q.options, q.answer) }));
       const good = qs.filter(q => !mcqProblem(q)).map((q, i) => ({
         id: `v${i + 1}`, format: (q.format && q.format in VOCAB_FORMATS ? q.format : plan[i] ?? 'completion') as VocabFormat,
         prompt: str(q.question, 600), options: (q.options as string[]).map(o => str(o, 200)), answer: Number(q.answer),
